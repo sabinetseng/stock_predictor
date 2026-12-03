@@ -3,6 +3,8 @@ from django.http import JsonResponse, HttpResponseRedirect
 from django.shortcuts import render
 from django.utils import timezone
 from django.views.decorators.http import require_POST
+from django.views.decorators.csrf import csrf_exempt
+from django.views.decorators.http import require_http_methods
 import json
 from datetime import datetime as _dt
 
@@ -1262,3 +1264,58 @@ def _tw_iso_str(iso_str):
     except (TypeError, ValueError):
         return iso_str
     return timezone.localtime(dt).isoformat() if timezone.is_aware(dt) else dt.isoformat()
+
+
+@csrf_exempt
+@require_http_methods(["POST"])
+def train_tft_async(request, stock_code):
+    """
+    啟動非同步 TFT 訓練，立即回傳 task_id，
+    進度透過 WebSocket 推送到前端。
+    """
+    try:
+        data = json.loads(request.body)
+        model_type = data.get("model_type", "tft")
+        if model_type != "tft":
+            return JsonResponse({"success": False, "message": "僅支援 TFT 非同步訓練"}, status=400)
+
+        model_params = {
+            "seq_len": int(data.get("seq_len", 30)),
+            "d_model": int(data.get("d_model", 32)),
+            "n_heads": int(data.get("n_heads", 4)),
+            "num_layers": int(data.get("num_layers", 2)),
+            "dropout": float(data.get("dropout", 0.1)),
+            "learning_rate": float(data.get("learning_rate", 0.003)),
+            "epochs": int(data.get("epochs", 30)),
+            "batch_size": int(data.get("batch_size", 128)),
+            "random_state": 42,
+            "early_stopping_patience": 5,
+        }
+
+        from apps.stocks.services import get_training_data
+        train_df, val_df, feature_cols = get_training_data(stock_code, model_params)
+
+        if train_df is None or len(train_df) == 0:
+            return JsonResponse({"success": False, "message": "無可用訓練資料"}, status=400)
+
+        train_data_json = train_df.to_json(orient="records", date_format="iso")
+        val_data_json = val_df.to_json(orient="records", date_format="iso") if val_df is not None else "[]"
+
+        from apps.stocks.tasks import train_tft_task
+        task = train_tft_task.delay(
+            stock_code=stock_code,
+            model_params=model_params,
+            train_data_json=train_data_json,
+            val_data_json=val_data_json,
+            feature_cols=list(feature_cols)
+        )
+
+        return JsonResponse({
+            "success": True,
+            "task_id": task.id,
+            "message": "TFT 訓練已在背景啟動，進度將透過 WebSocket 推送"
+        })
+
+    except Exception as e:
+        logger.exception(f"啟動 TFT 訓練失敗: {e}")
+        return JsonResponse({"success": False, "message": str(e)}, status=500)
