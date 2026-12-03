@@ -62,6 +62,27 @@ source venv/bin/activate
 
 > 再 `pip install -r requirements.txt` 即可。
 
+### 1.1 安裝系統相依套件（首次設定時需執行一次）
+
+**macOS (Homebrew)**
+```bash
+brew install redis ta-lib
+brew services start redis
+```
+
+**Ubuntu / Debian**
+```bash
+sudo apt-get update
+sudo apt-get install redis-server ta-lib
+sudo systemctl start redis
+```
+
+**Windows**
+- Redis：下載安裝 [Memurai](https://www.memurai.com/) 或使用 Docker `docker run -d -p 6379:6379 redis`
+- TA-Lib：下載對應 wheel 檔安裝
+
+> **注意**：TA-Lib 需系統底層 C 函式庫，Mac 用 `brew install ta-lib`，Ubuntu 用 `apt-get install libta-lib-dev`，Windows 需下載對應 wheel。
+
 ### 2. 確認 `.env` 內的資料庫密碼
 
 打開 `.env`，把 `DATABASE_URL` 改成你本機 PostgreSQL 的實際帳密：
