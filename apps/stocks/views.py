@@ -313,11 +313,22 @@ def stock_detail(request, stock_code):
             if _r.model_type not in model_runs:
                 model_runs[_r.model_type] = {
                     "model_version": _r.model_version,
-                    "threshold": float(getattr(_r, "threshold", None) or 0.5),
+                    "threshold": services.resolve_prediction_threshold(_r),
                     "train_start": _r.train_start.isoformat() if _r.train_start else None,
                     "train_end": _r.train_end.isoformat() if _r.train_end else None,
                     "validation_start": _r.validation_start.isoformat() if _r.validation_start else None,
                     "validation_end": _r.validation_end.isoformat() if _r.validation_end else None,
+                    "test_start": _r.test_start.isoformat() if _r.test_start else None,
+                    "test_end": _r.test_end.isoformat() if _r.test_end else None,
+                    "test_accuracy": float(_r.test_accuracy) if _r.test_accuracy is not None else None,
+                    "test_precision": float(_r.test_precision) if _r.test_precision is not None else None,
+                    "test_recall": float(_r.test_recall) if _r.test_recall is not None else None,
+                    "test_auc": float(_r.test_auc) if _r.test_auc is not None else None,
+                    "test_pr_auc": float(_r.test_pr_auc) if _r.test_pr_auc is not None else None,
+                    "test_naive_fixed_auc": float(_r.test_naive_fixed_auc) if _r.test_naive_fixed_auc is not None else None,
+                    "test_naive_persistence_auc": float(_r.test_naive_persistence_auc) if _r.test_naive_persistence_auc is not None else None,
+                    "val_precision_at_threshold": float(_r.val_precision_at_threshold) if _r.val_precision_at_threshold is not None else None,
+                    "test_precision_at_threshold": float(_r.test_precision_at_threshold) if _r.test_precision_at_threshold is not None else None,
                 }
 
         # 全域最近一次完成（作為 threshold 等舊有參考的 fallback）
@@ -344,7 +355,10 @@ def stock_detail(request, stock_code):
             }
             default_threshold = _default_run["threshold"]
         elif latest_run:
-            default_threshold = float(getattr(latest_run, "threshold", None) or 0.5)
+            # 沒有預設架構（TFT）的完成紀錄時，退回全域最近一次完成的模型門檻；
+            # 門檻一律呼叫 services.resolve_prediction_threshold()，
+            # 與預測／訊號端保持同一個來源（SPEC.md 功能需求 4）。
+            default_threshold = services.resolve_prediction_threshold(latest_run)
 
         context = {
             "stock_code": stock_code,

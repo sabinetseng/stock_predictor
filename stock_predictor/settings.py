@@ -92,14 +92,15 @@ TEMPLATES = [
 WSGI_APPLICATION = "stock_predictor.wsgi.application"
 
 # 資料庫設定：使用 PostgreSQL
+# 資料庫設定：使用 SQLite（含 WAL 模式以減少寫入衝突）
 DATABASES = {
     'default': {
-        'ENGINE': 'django.db.backends.postgresql',
-        'NAME': 'stock_predictor',
-        'USER': 'postgres',
-        'PASSWORD': 'postgres',
-        'HOST': 'localhost',
-        'PORT': '5432',
+        'ENGINE': 'django.db.backends.sqlite3',
+        'NAME': BASE_DIR / 'db.sqlite3',
+        'OPTIONS': {
+            'timeout': 20,
+            'init_command': 'PRAGMA journal_mode=WAL;',
+        },
     }
 }
 
@@ -159,8 +160,10 @@ VALIDATION_DATE_END = "2025-12-31"
 LABEL_RETURN_THRESHOLD = 0.03
 LABEL_LOOKAHEAD_TRADING_DAYS = 20
 
+PREDICTION_THRESHOLD = 0.5  # 點數機率轉為標籤的門檻，可在策略頁面調整
+
 # 標籤定義預設採用進階雙關卡版本（超額報酬 + 停損），預設啟用
-USE_ADVANCED_LABEL_GATE = True
+USE_ADVANCED_LABEL_GATE = False
 
 # 交易日行事曆資料來源：優先使用 FinMind，若 FinMind 無提供則退回其他公開資料源
 TRADING_CALENDAR_SOURCE = "finmind"
@@ -170,7 +173,7 @@ TRADING_CALENDAR_SOURCE = "finmind"
 PRIMARY_MODEL = "lightgbm"
 SECONDARY_MODEL = "xgboost"  # 選用，供效果比較
 
-# 停損關卡（僅在 USE_ADVANCED_LABEL_GATE = True 時生效）
+# 停損關卡（僅在 USE_ADVANCED_LABEL_GATE = False 時生效）
 STOP_LOSS_RATIO = 0.95
 
 # 大盤對照指數代碼（用於相對強弱勢、Beta 計算）

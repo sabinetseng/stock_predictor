@@ -181,6 +181,51 @@ class StockFeatureDaily(models.Model):
         null=True, blank=True, verbose_name="ETF 折溢價率相較 5 日前的變化 (百分點)"
     )
 
+    # ===== 純外資籌碼特徵（外資與投信分開計算）=====
+    #
+    # 為什麼要跟投信分開？
+    #   外資偏基本面、長線、資金量大；投信偏季底作帳、短線。
+    #   兩者合併成「法人買賣超」會讓不同的訊號互相抵銷，看不見外資的真實態度。
+    #
+    # 為什麼這些欄位要「平移一個交易日」？
+    #   外資買賣超是當日「盤後」才公布的資料，但本專案的標籤是以 T 日「收盤價」
+    #   為進場基準（見 services.build_labels 的 return_20 計算）。
+    #   若特徵直接使用 T 日當天的外資數字，等於用收盤後才知道的資訊去賺
+    #   當日收盤就起算的報酬 → 這是無法執行的 look-ahead（偷看未來）。
+    #   因此本區所有欄位在 T 日這列，放的其實是 T-1 日（含）以前的外資資料。
+    foreign_net_buy_ratio_5d = models.FloatField(
+        null=True, blank=True,
+        verbose_name="外資近5日累計買賣超佔近5日成交量比例 (%)，已平移一日",
+    )
+    foreign_net_buy_ratio_20d = models.FloatField(
+        null=True, blank=True,
+        verbose_name="外資近20日累計買賣超佔近20日成交量比例 (%)，已平移一日",
+    )
+    foreign_consecutive_buy_days = models.FloatField(
+        null=True, blank=True,
+        verbose_name="外資連續買超天數（負值代表連續賣超天數），已平移一日",
+    )
+    foreign_buy_streak_strength = models.FloatField(
+        null=True, blank=True,
+        verbose_name="目前這一段連續買超的累計張數（連續賣超時為累計賣超），已平移一日",
+    )
+    foreign_net_buy_zscore_60d = models.FloatField(
+        null=True, blank=True,
+        verbose_name="外資當日買賣超相對自身近60日均值的標準分數，已平移一日",
+    )
+    foreign_volume_share = models.FloatField(
+        null=True, blank=True,
+        verbose_name="外資當日買賣超佔當日成交量比例 (%)，已平移一日",
+    )
+    foreign_trust_divergence = models.FloatField(
+        null=True, blank=True,
+        verbose_name="外資與投信買賣超方向背離程度（同向為0、背離時為兩者相對強度差），已平移一日",
+    )
+    trust_net_buy_ratio_20d = models.FloatField(
+        null=True, blank=True,
+        verbose_name="投信近20日累計買賣超佔近20日成交量比例 (%)，作為外資的對照組，已平移一日",
+    )
+
     class Meta:
         verbose_name = "個股日頻特徵"
         unique_together = ("stock", "trade_date")
@@ -261,6 +306,7 @@ class StockPrediction(models.Model):
     stock = models.ForeignKey(StockBasicInfo, on_delete=models.CASCADE, related_name="predictions")
     trade_date = models.DateField()
     predicted_probability = models.FloatField(verbose_name="模型預測為1的機率")
+    threshold_used = models.FloatField(null=True, blank=True, verbose_name="用於轉換機率的門檻值")
     predicted_label = models.SmallIntegerField()
     model_version = models.CharField(max_length=100, verbose_name="模型版本，供之後做版本管理")
     created_at = models.DateTimeField(auto_now_add=True)
@@ -355,6 +401,33 @@ class ModelTrainingRun(models.Model):
     # 背景訓練心跳：訓練進行中每 ~60 秒更新一次；超過 30 分鐘無心跳視為中斷
     # （Render 重新部署/重啟會殺掉背景訓練子行程），由 mark_stale_runs_failed
     # 自動標記 failed，避免殭屍紀錄永遠卡在 running。
+    threshold = models.FloatField(default=0.5, verbose_name="預測門檻（0~1），用於將機率轉為標籤")
+    test_start = models.DateField(null=True, blank=True, verbose_name="盲測區間開始日")
+    test_end = models.DateField(null=True, blank=True, verbose_name="盲測區間結束日")
+    test_accuracy = models.FloatField(null=True, blank=True, verbose_name="盲測準確率")
+    test_precision = models.FloatField(null=True, blank=True, verbose_name="盲測精確率")
+    test_recall = models.FloatField(null=True, blank=True, verbose_name="盲測召回率")
+    test_auc = models.FloatField(null=True, blank=True, verbose_name="盲測 AUC")
+    test_pr_auc = models.FloatField(null=True, blank=True, verbose_name="盲測 PR-AUC")
+    # 天真基準線（DIAGNOSIS.md 缺口 2）：AUC 0.58 到底算不算有預測力？不能只看絕對值，
+    # 必須跟「完全不會預測」的基準線比。兩種基準線都只在盲測區計算：
+    #   naive_fixed_auc      ：固定預測（全部樣本猜同一個機率）→ 排序能力天然是 0.5
+    #   naive_persistence_auc：時間序 naïve（今天的預測＝同一支股票前一天的實際標籤）
+    test_naive_fixed_auc = models.FloatField(
+        null=True, blank=True, verbose_name="盲測區天真基準線 AUC（固定預測）",
+    )
+    test_naive_persistence_auc = models.FloatField(
+        null=True, blank=True, verbose_name="盲測區天真基準線 AUC（時間序 naïve）",
+    )
+    # 方向命中率（DIAGNOSIS.md 缺口 3）：在「實際使用的門檻」下，「說會漲時真的漲」的比率。
+    # test_precision 是門檻固定 0.5 的版本；這兩個欄位是「策略頁面預設 threshold」的版本，
+    # 純看分類品質、不牽涉交易規則（買賣點、停利停損）。
+    val_precision_at_threshold = models.FloatField(
+        null=True, blank=True, verbose_name="驗證區 precision @ 門檻",
+    )
+    test_precision_at_threshold = models.FloatField(
+        null=True, blank=True, verbose_name="盲測區 precision @ 門檻",
+    )
     heartbeat_at = models.DateTimeField(null=True, blank=True, verbose_name="最後心跳時間")
 
     class Meta:

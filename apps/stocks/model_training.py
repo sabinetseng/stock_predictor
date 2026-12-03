@@ -27,6 +27,10 @@ from django.conf import settings
 from django.utils import timezone
 
 from .models import StockFeatureDaily, StockFeatureMonthly, StockLabel, ModelTrainingRun
+# 純外資籌碼特徵的欄位清單，單一來源在 services.py（那裡也是實際計算的地方），
+# 這裡沿用同一份清單，確保「計算端」與「訓練端」的特徵永遠一致。
+# services.py 只在函式內部延遲匯入 model_training，因此這個匯入不會造成循環匯入。
+from .services import FOREIGN_FEATURE_COLUMNS
 
 # LightGBM 4.x 的 sklearn 接口對「搭配 early stopping 的 eval_set」會持續噴 deprecation 提醒，
 # 屬已知噪音（功能正常且專案仍用回調式早停），全模組層級抑制，讓訓練輸出保持乾淨。
@@ -53,6 +57,9 @@ FEATURE_COLUMNS = [
     "etf_premium_discount", "etf_premium_ma5", "etf_premium_z20", "etf_premium_chg_5d",
     # 月頻（原有）
     "revenue_mom", "revenue_yoy",
+    # 純外資籌碼特徵（外資與投信分開；已依公告時差平移一日）
+    # 用 * 展開共用清單，確保與 services.py 的計算端完全一致
+    *FOREIGN_FEATURE_COLUMNS,
 ]
 
 MODELS_DIR = os.path.join(settings.BASE_DIR, "trained_models")
@@ -164,6 +171,15 @@ FEATURE_DESCRIPTIONS = {
     "etf_premium_chg_5d": "ETF折溢價5日變化，溢價擴張/收斂（僅ETF有值）",
     "revenue_mom": "月營收月增率(MoM)，基本面成長動能",
     "revenue_yoy": "月營收年增率(YoY)，基本面年成長",
+    # ===== 純外資籌碼特徵（外資與投信分開計算，且已依公告時差平移一日）=====
+    "foreign_net_buy_ratio_5d": "外資近5日累計買超佔近5日成交量比例(%)，短期外資力道",
+    "foreign_net_buy_ratio_20d": "外資近20日累計買超佔近20日成交量比例(%)，中期外資態度",
+    "foreign_consecutive_buy_days": "外資連續買超天數（負值為連續賣超），連續性比單日金額更有訊號",
+    "foreign_buy_streak_strength": "目前這段連續買超的累計張數，區分「小買不停」與「一次大買」",
+    "foreign_net_buy_zscore_60d": "外資當日買超相對自身近60日的標準分數，消除個股規模差異",
+    "foreign_volume_share": "外資當日買超佔當日成交量比例(%)，衡量外資對該股的影響力",
+    "foreign_trust_divergence": "外資與投信方向背離程度，正為外資買投信賣、負為外資賣投信買",
+    "trust_net_buy_ratio_20d": "投信近20日累計買超佔成交量比例(%)，作為外資的對照組",
 }
 
 
@@ -174,6 +190,10 @@ FEATURE_CATEGORIES = [
     ("相對大盤", ["excess_return_vs_benchmark", "beta_vs_benchmark"]),
     ("跨市場總經", ["usd_twd_change_rate", "sox_change_rate", "vix_level_percentile", "vix_change_rate"]),
     ("籌碼面進階", ["inst_net_buy_20d", "inst_accel", "margin_mom"]),
+    ("外資籌碼（純外資）", ["foreign_net_buy_ratio_5d", "foreign_net_buy_ratio_20d",
+                          "foreign_consecutive_buy_days", "foreign_buy_streak_strength",
+                          "foreign_net_buy_zscore_60d", "foreign_volume_share",
+                          "foreign_trust_divergence", "trust_net_buy_ratio_20d"]),
     ("技術面進階", ["bias_ma20", "bias_ma60", "vol_ratio_5_20", "volatility_20d",
                     "rsi_diff_3d", "rsi_monthly", "macd_monthly"]),
     ("跨市場進階", ["sox_mom", "rs_vs_sox", "usd_twd", "vix"]),
@@ -352,6 +372,9 @@ def _load_dataset(start_date, end_date, stock_codes=None, label_version="advance
         "sox_mom", "rs_vs_sox", "usd_twd", "vix",
         "etf_premium_discount", "etf_premium_ma5", "etf_premium_z20", "etf_premium_chg_5d",
     ]
+    # 純外資籌碼特徵：直接展開共用清單，避免這裡漏改導致 KeyError
+    for foreign_column in FOREIGN_FEATURE_COLUMNS:
+        daily_field_names.append(foreign_column)
     daily_df = pd.DataFrame(list(
         daily_qs.values("stock__stock_code", "trade_date", *daily_field_names)
     ))
@@ -465,6 +488,292 @@ def mark_stale_runs_failed():
         run.save(update_fields=["status", "notes"])
         marked += 1
     return marked
+
+
+# ---------------------------------------------------------
+# 盲測區（hold-out）評估與天真基準線
+# 對應 DIAGNOSIS.md 缺口 1~3、SPEC.md 功能需求 3 與驗收標準 1~3。
+# ---------------------------------------------------------
+# 設計原則（刻意寫得直白好讀）：
+# - 「盲測區」＝訓練（60%）與驗證（20%）之後剩下的最新資料（最後 20%）。
+#   訓練流程完全不碰這一區，只有訓練完成後才拿來評估，所以它的分數才代表
+#   「面對沒看過的資料」的真實表現。
+# - 這裡全部是「評估用」程式碼，不影響模型本身；評估失敗（資料不足、只有單一類別）
+#   只記下原因，不會讓訓練變成 failed。
+# - 評估用的模型必須是「只用訓練集訓練的那一顆」，不能是 refit_on_all 之後
+#   （重擬合看過驗證集）的模型，否則盲測就不再是盲測。
+NAIVE_FIXED_AUC = 0.5
+# 固定預測（所有樣本都猜同一個機率）等於完全沒有排序能力，
+# 依 AUC 的定義必然是 0.5。這裡當成「天真基準線」的下限值。
+# 評估指標固定用 0.5 當門檻（與驗證區的 accuracy/precision/recall 同一慣例），
+# 這樣「驗證 vs 盲測」才能一格一格對照；想看「實際使用門檻」的表現請看
+# precision_at_threshold 那組欄位。
+
+
+def _stock_codes_of(run):
+    """
+    把 run.stock_codes（逗號分隔字串）轉成清單。
+
+    吃什麼參數：
+        run：ModelTrainingRun 物件。
+
+    回傳什麼：
+        list[str]；若字串為空代表「資料庫內全部股票」，回傳 None。
+    """
+    if not run.stock_codes:
+        return None
+
+    codes = [code.strip() for code in run.stock_codes.split(",") if code.strip()]
+    if not codes:
+        return None
+
+    return codes
+
+
+def _resolve_test_window(run):
+    """
+    決定「盲測區間」要抓哪一段日期。
+
+    吃什麼參數：
+        run：ModelTrainingRun 物件。
+
+    回傳什麼：
+        (start_date, end_date) 二元組；無法決定時回傳 (None, None)。
+
+    規則：
+        1. run.test_start / run.test_end 都有值時直接採用（使用者自訂的盲測區）
+        2. 否則從 validation_end 的「下一天」開始，到資料庫內該標籤版本最新一筆
+           標籤當天為止（build_labels 已經扣掉最後 20 個交易日，
+           所以最新標籤日就是「還算得出答案」的最後一天）
+    """
+    if run.test_start and run.test_end:
+        return run.test_start, run.test_end
+
+    if not run.validation_end:
+        return None, None
+
+    start_date = run.validation_end + datetime.timedelta(days=1)
+
+    label_qs = StockLabel.objects.filter(label_version=run.label_version)
+    stock_codes = _stock_codes_of(run)
+    if stock_codes:
+        label_qs = label_qs.filter(stock__stock_code__in=stock_codes)
+
+    latest_label_date = label_qs.order_by("-trade_date").values_list("trade_date", flat=True).first()
+    if not latest_label_date:
+        return None, None
+    if latest_label_date < start_date:
+        return None, None
+
+    return start_date, latest_label_date
+
+
+def _naive_persistence_scores(eval_df):
+    """
+    時間序 naïve 基準線的分數。
+
+    概念：完全不看任何特徵，直接假設「昨天會漲，今天也會漲」，
+    用「同一支股票前一個交易日的實際標籤」當成今天的預測分數（0 或 1）。
+
+    吃什麼參數：
+        eval_df：含 stock_code / trade_date / label 的 DataFrame。
+
+    回傳什麼：
+        pandas Series（索引與 eval_df 相同），每支股票的第一筆因為沒有前一天，
+        會是 NaN，呼叫端必須自行剔除後再比較。
+    """
+    ordered = eval_df.sort_values(["stock_code", "trade_date"])
+    shifted = ordered.groupby("stock_code")["label"].shift(1)
+    return shifted.reindex(eval_df.index)
+
+
+def _safe_auc(y_true, y_score):
+    """
+    安全地計算 AUC：樣本為空、或只有單一類別時回傳 None。
+
+    吃什麼參數：
+        y_true：實際標籤（0/1）
+        y_score：預測分數
+
+    回傳什麼：
+        float 或 None
+    """
+    y_true_array = np.asarray(y_true)
+    if len(y_true_array) == 0:
+        return None
+    if len(np.unique(y_true_array)) < 2:
+        return None
+
+    return float(roc_auc_score(y_true_array, np.asarray(y_score)))
+
+
+def _metrics_at_threshold(y_true, y_score, threshold):
+    """
+    把機率用「指定門檻」切成 0/1 後，算 accuracy / precision / recall。
+
+    吃什麼參數：
+        y_true：實際標籤（0/1）
+        y_score：模型輸出機率
+        threshold：門檻值（>= 門檻算 1，與 predict 端同一套判定規則）
+
+    回傳什麼：
+        dict，{"accuracy": float, "precision": float, "recall": float}
+    """
+    y_true_array = np.asarray(y_true)
+    y_pred = (np.asarray(y_score) >= threshold).astype(int)
+
+    return {
+        "accuracy": float(accuracy_score(y_true_array, y_pred)),
+        "precision": float(precision_score(y_true_array, y_pred, zero_division=0)),
+        "recall": float(recall_score(y_true_array, y_pred, zero_division=0)),
+    }
+
+
+def _predict_scores_on_subset(model, full_df, subset_df, used_cols):
+    """
+    對「subset_df」算出模型機率，回傳的 Series 索引與 subset_df 完全相同。
+
+    為什麼要傳 full_df：TFT 是序列模型，每一列的視窗需要「往前 seq_len 天」的
+    連續歷史，如果只餵盲測區那幾列，前 seq_len 列會因為湊不出視窗而拿到中性機率
+    （TFTClassifier 的既定行為）。因此 TFT 一律用「整段資料」推論，再只挑出盲測區
+    那幾列；樹模型不需要歷史，直接送特徵矩陣即可。
+
+    吃什麼參數：
+        model：訓練好的模型（需有 predict_proba）
+        full_df：完整資料（含 stock_code / trade_date / 特徵欄位 / label）
+        subset_df：要取分數的那幾列（通常是盲測區）
+        used_cols：模型實際使用的特徵欄位（list）
+
+    回傳什麼：
+        pandas Series（索引同 subset_df.index）
+        前提：full_df 的列索引必須唯一（_load_dataset 產生的 DataFrame 皆是如此）
+    """
+    if bool(getattr(model, "requires_sequence", False)):
+        frame = full_df[["stock_code", "trade_date"] + list(used_cols)].copy()
+        frame = frame.sort_values(["stock_code", "trade_date"])
+        proba_sorted = np.asarray(model.predict_proba(frame))[:, 1]
+        all_scores = pd.Series(proba_sorted, index=frame.index)
+        return all_scores.reindex(subset_df.index)
+
+    x_subset = subset_df[list(used_cols)].apply(pd.to_numeric, errors="coerce").astype("float64")
+    proba = np.asarray(model.predict_proba(x_subset))[:, 1]
+    return pd.Series(proba, index=subset_df.index)
+
+
+def evaluate_holdout(run, model, used_cols, threshold):
+    """
+    在盲測區上評估模型，並和兩種天真基準線對照。
+
+    吃什麼參數：
+        run：ModelTrainingRun 物件（提供區間與股票範圍）
+        model：要評估的模型——必須是「只用訓練集訓練」的那一顆
+               （不能是 refit_on_all 重擬合後的模型，否則盲測不再是盲測）
+        used_cols：模型實際使用的特徵欄位（list）
+        threshold：策略頁面預設門檻（0~1），用於 precision@門檻
+
+    回傳什麼：
+        dict：
+          可以評估 → {"available": True, "test_start", "test_end", "n_test",
+                       "metrics": {accuracy, precision, recall, auc, pr_auc},
+                       "naive": {fixed_auc, persistence_auc, n_common},
+                       "precision_at_threshold": {threshold, value, n_positive_pred},
+                       "compare": {auc_minus_fixed, auc_minus_persistence, beats_both}}
+          不能評估 → {"available": False, "reason": "..."}
+    """
+    test_start, test_end = _resolve_test_window(run)
+    if not test_start or not test_end:
+        return {"available": False, "reason": "無法決定盲測區間（缺少驗證結束日或標籤資料）"}
+
+    # 取「訓練起始日 ~ 盲測結束日」的完整資料：TFT 需要前面的歷史來暖視窗，
+    # 樹模型只會用到盲測區那幾列（多讀的資料不影響結果）。
+    full_df, _, _ = _load_dataset(
+        run.train_start, test_end, _stock_codes_of(run), run.label_version,
+    )
+    if full_df.empty:
+        return {"available": False, "reason": "盲測區間沒有標籤／特徵資料，請先執行 build_features 與 build_labels"}
+
+    full_df = full_df.dropna(subset=[c for c in used_cols])
+    if full_df.empty:
+        return {"available": False, "reason": "剔除特徵缺值後沒有可用樣本"}
+
+    eval_df = full_df[full_df["trade_date"] >= pd.Timestamp(test_start)]
+    if eval_df.empty:
+        return {"available": False, "reason": f"盲測區間（{test_start}~{test_end}）內沒有可用樣本"}
+
+    y_test = eval_df["label"]
+    model_scores = _predict_scores_on_subset(model, full_df, eval_df, used_cols)
+
+    # 盲測區指標：accuracy/precision/recall 固定用 0.5 門檻（與驗證區同一慣例），
+    # 這樣「驗證 vs 盲測」可以直接對照；門檻 0.5 無法算的情形交由函式內部處理。
+    at_half = _metrics_at_threshold(y_test, model_scores, 0.5)
+    test_auc = _safe_auc(y_test, model_scores)
+
+    if test_auc is None:
+        test_pr_auc = None
+    else:
+        test_pr_auc = float(average_precision_score(np.asarray(y_test), model_scores.to_numpy()))
+
+    # ---------------------------------------------------------
+    # 天真基準線：為了公平比較，模型與基準線必須用「完全相同的樣本」算 AUC
+    # （時間序 naïve 每支股票的第一筆沒有前一天，不能算），因此取交集。
+    # ---------------------------------------------------------
+    persistence_scores = _naive_persistence_scores(eval_df)
+    common_index = persistence_scores.dropna().index
+
+    if len(common_index) == 0:
+        model_auc_common = None
+        persistence_auc = None
+    else:
+        model_auc_common = _safe_auc(y_test.loc[common_index], model_scores.loc[common_index])
+        persistence_auc = _safe_auc(y_test.loc[common_index], persistence_scores.loc[common_index])
+
+    compare = {
+        "auc_minus_fixed": None,
+        "auc_minus_persistence": None,
+        "beats_both": None,
+    }
+    if model_auc_common is not None:
+        compare["auc_minus_fixed"] = float(model_auc_common - NAIVE_FIXED_AUC)
+        if persistence_auc is not None:
+            compare["auc_minus_persistence"] = float(model_auc_common - persistence_auc)
+        compare["beats_both"] = bool(
+            model_auc_common - NAIVE_FIXED_AUC > 0 and
+            (persistence_auc is None or model_auc_common - persistence_auc > 0)
+        )
+
+    # ---------------------------------------------------------
+    # precision @ 門檻：在「實際使用的門檻」下，「說會漲時真的漲」的比率
+    # （DIAGNOSIS.md 缺口 3；不牽涉停利停損等交易規則，純看分類品質）
+    # ---------------------------------------------------------
+    threshold_metrics = _metrics_at_threshold(y_test, model_scores, threshold)
+    n_positive_pred = int((model_scores.to_numpy() >= threshold).sum())
+
+    return {
+        "available": True,
+        "test_start": test_start.isoformat(),
+        "test_end": test_end.isoformat(),
+        "n_test": int(len(eval_df)),
+        "metrics": {
+            "accuracy": at_half["accuracy"],
+            "precision": at_half["precision"],
+            "recall": at_half["recall"],
+            "auc": test_auc,
+            "pr_auc": test_pr_auc,
+        },
+        "naive": {
+            "fixed_auc": NAIVE_FIXED_AUC,
+            "persistence_auc": persistence_auc,
+            "n_common": int(len(common_index)),
+            "model_auc_on_common": model_auc_common,
+        },
+        "precision_at_threshold": {
+            "threshold": float(threshold),
+            "value": threshold_metrics["precision"],
+            "recall": threshold_metrics["recall"],
+            "n_positive_pred": n_positive_pred,
+        },
+        "compare": compare,
+    }
 
 
 def run_training(training_run_id):
@@ -591,6 +900,9 @@ def run_training(training_run_id):
         has_both_classes = y_val.nunique() > 1
         repeat_metrics = []
         trained_models = []
+        # 每一輪在驗證集上的機率，索引與 trained_models 對齊；
+        # 用來算「驗證區 precision @ 實際門檻」（不必為了這數字重新推論一次）。
+        repeat_val_scores = []
         timeout_hit = False
 
         for i in range(n_repeats):
@@ -721,6 +1033,7 @@ def run_training(training_run_id):
                 "pr_auc": average_precision_score(y_val, y_proba) if has_both_classes else None,
             })
             trained_models.append(model)
+            repeat_val_scores.append(np.asarray(y_proba))
 
 
         def _mean(key):
@@ -758,6 +1071,10 @@ def run_training(training_run_id):
         if not trained_models:
             raise RuntimeError("所有重複訓練均未完成（可能因訓練超時），沒有任何可保存的模型")
         final_model = trained_models[closest_idx]
+        # 盲測評估必須用「只用訓練集訓練」的這一顆（下面 refit_on_all 會把
+        # final_model 換成看過驗證集的重擬合版本，那樣就不算盲測了）
+        split_model = final_model
+        val_scores = repeat_val_scores[closest_idx]
 
         # ---------------------------------------------------------
         # （可選）最終重擬合 refit_on_all：
@@ -862,6 +1179,28 @@ def run_training(training_run_id):
             except Exception:
                 feature_importance = []  # 取不到重要性不影響訓練結果
 
+        # ---------------------------------------------------------
+        # 盲測區評估與天真基準線（DIAGNOSIS.md 缺口 1~3；SPEC.md 功能需求 3）
+        # 訓練完成後才碰盲測區，所以它的分數才代表「面對沒看過的資料」的真實表現。
+        # 評估失敗只把原因記在 notes，不讓整次訓練變成 failed。
+        # ---------------------------------------------------------
+        eval_threshold = getattr(run, "threshold", None)
+        if eval_threshold is None:
+            eval_threshold = getattr(settings, "PREDICTION_THRESHOLD", 0.5)
+        eval_threshold = float(eval_threshold)
+
+        holdout = {"available": False, "reason": "未執行盲測評估"}
+        try:
+            holdout = evaluate_holdout(run, split_model, used_cols, eval_threshold)
+        except Exception as holdout_exc:  # noqa: BLE001
+            holdout = {"available": False, "reason": f"盲測評估失敗：{holdout_exc}"}
+
+        # 驗證區 precision @ 實際門檻：純看「說會漲時真的漲」的比率，
+        # 不含停利停損等交易規則（DIAGNOSIS.md 缺口 3）
+        val_precision_at_threshold = float(
+            precision_score(y_val, (val_scores >= eval_threshold).astype(int), zero_division=0)
+        )
+
         # 記錄驗證期距離訓練期結束多久（月數），供 walk-forward 分析用（PROJECT_PLAN.md 10.6節）
         months_gap = (
             (run.validation_start.year - run.train_end.year) * 12
@@ -876,12 +1215,48 @@ def run_training(training_run_id):
         run.pr_auc = pr_auc
         run.auc_std = auc_std
         run.pr_auc_std = pr_auc_std
+        # 盲測區評估結果（DIAGNOSIS.md 缺口 1~3）：訓練時沒看過的資料表現，
+        # 以及與天真基準線的對照；評估失敗時欄位維持 None。
+        if holdout.get("available"):
+            run.test_start = datetime.date.fromisoformat(holdout["test_start"])
+            run.test_end = datetime.date.fromisoformat(holdout["test_end"])
+            run.test_accuracy = holdout["metrics"]["accuracy"]
+            run.test_precision = holdout["metrics"]["precision"]
+            run.test_recall = holdout["metrics"]["recall"]
+            run.test_auc = holdout["metrics"]["auc"]
+            run.test_pr_auc = holdout["metrics"]["pr_auc"]
+            run.test_naive_fixed_auc = holdout["naive"]["fixed_auc"]
+            run.test_naive_persistence_auc = holdout["naive"]["persistence_auc"]
+            run.test_precision_at_threshold = holdout["precision_at_threshold"]["value"]
+        run.val_precision_at_threshold = val_precision_at_threshold
         run.months_from_train_end = months_gap
         run.feature_importance = feature_importance
         run.model_file_path = model_file_path
         run.completed_at = timezone.now()
         stock_scope = run.stock_codes if run.stock_codes else "資料庫內全部股票"
         extra_notes = []
+        # 盲測區評估摘要（DIAGNOSIS.md 缺口 1~3）：寫進 notes 讓「歷史訓練紀錄」
+        # 一眼就能看到「訓練時沒看過的資料」的表現，以及有沒有贏過天真基準線。
+        if holdout.get("available"):
+            holdout_metrics = holdout["metrics"]
+            holdout_naive = holdout["naive"]
+            at_threshold = holdout["precision_at_threshold"]
+            extra_notes.append(
+                f"盲測區({holdout['test_start']}~{holdout['test_end']}, {holdout['n_test']}筆): "
+                f"AUC={holdout_metrics['auc']}, PR-AUC={holdout_metrics['pr_auc']}, "
+                f"precision@門檻={at_threshold['value']}"
+            )
+            extra_notes.append(
+                f"天真基準線(盲測區): 固定預測AUC={holdout_naive['fixed_auc']}, "
+                f"時間序naïveAUC={holdout_naive['persistence_auc']}, "
+                f"模型在共同樣本上AUC={holdout_naive['model_auc_on_common']}"
+            )
+            if holdout["compare"]["beats_both"] is True:
+                extra_notes.append("盲測區贏過兩種天真基準線")
+            elif holdout["compare"]["beats_both"] is False:
+                extra_notes.append("⚠ 盲測區未贏過天真基準線，模型預測力可能不可靠")
+        else:
+            extra_notes.append(f"盲測評估未完成: {holdout.get('reason', '未知原因')}")
         if timeout_hit:
             extra_notes.append(
                 f"訓練超時：已達 {TRAIN_TIMEOUT_SECONDS} 秒上限，後續重複訓練停止"
@@ -929,6 +1304,11 @@ def run_training(training_run_id):
 
         auc_display = f"{auc:.4f}±{auc_std:.4f}" if auc is not None else "N/A"
         pr_auc_display = f"{pr_auc:.4f}±{pr_auc_std:.4f}" if pr_auc is not None else "N/A"
+        # 盲測 AUC 若有算出來就一起顯示，讓使用者馬上看到「沒看過的資料」的表現
+        if holdout.get("available") and holdout["metrics"]["auc"] is not None:
+            test_auc_display = f"，盲測AUC={holdout['metrics']['auc']:.4f}"
+        else:
+            test_auc_display = ""
 
         stop_heartbeat.set()
 
@@ -936,13 +1316,16 @@ def run_training(training_run_id):
             "success": True,
             "message": (
                 f"訓練完成（重複{n_repeats}次）。AUC={auc_display}, PR-AUC={pr_auc_display}"
-                f"（訓練{len(train_df)}筆/驗證{len(val_df)}筆）"
+                f"{test_auc_display}（訓練{len(train_df)}筆/驗證{len(val_df)}筆）"
             ),
             "data": {
                 "accuracy": accuracy, "precision": precision, "recall": recall,
                 "auc": auc, "pr_auc": pr_auc, "auc_std": auc_std, "pr_auc_std": pr_auc_std,
                 "n_repeats": n_repeats, "model_file_path": model_file_path,
                 "hyperparams": hyperparams, "feature_columns": FEATURE_COLUMNS,
+                # 盲測評估與 precision@門檻（SPEC.md 功能需求 3）
+                "holdout": holdout,
+                "val_precision_at_threshold": val_precision_at_threshold,
             },
         }
 

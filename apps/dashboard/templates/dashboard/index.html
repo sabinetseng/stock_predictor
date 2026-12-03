@@ -156,7 +156,7 @@
         .chart-card > div[id^="chart-"] { height:380px; min-height:300px; }
         .chart-card p { color:var(--muted); font-size:13px; }
 
-        /* ===== AI 預測結果卡 ===== */
+        /* ===== 預測結果卡 ===== */
         #prediction-result-box { display:none; border-left:5px solid var(--primary); }
         #prediction-result-content p { margin:6px 0; }
         .recommendation { padding:6px 14px; border-radius:999px; font-weight:bold; display:inline-block; font-size:14px; }
@@ -190,7 +190,7 @@
             <div class="brand">
                 <div>
                     <h1>台股預測系統</h1>
-                    <p class="brand-sub">資料同步 · 特徵工程 · 模型訓練 · AI 買點預測</p>
+                    <p class="brand-sub">資料同步 · 特徵工程 · 模型訓練 · 量化買點預測</p>
                 </div>
             </div>
             <div class="search-group">
@@ -202,7 +202,7 @@
 
     <div class="container">
 
-        <!-- 工作流程順序：資料同步 → 特徵工程 → 標籤建立 → 訓練/驗證區間設定 → AI預測，一步步照順序按 -->
+        <!-- 工作流程順序：資料同步 → 特徵工程 → 標籤建立 → 訓練/驗證區間設定 → 模型預測，一步步照順序按 -->
         <section class="card">
             <h2 class="card-title">標準作業流程（由左至右依序執行）</h2>
             <div class="workflow">
@@ -380,13 +380,13 @@
             </div>
         </section>
 
-        <!-- 6. 進行 AI 預測卡片 -->
+        <!-- 6. 進行模型預測卡片 -->
         <section class="card">
-            <h2 class="card-title">6. 進行 AI 預測</h2>
+            <h2 class="card-title">6. 進行模型預測</h2>
             <p class="hint-text">純預測模式：不同步資料（含美金資料）、不建立特徵、不建立標籤，用最後一次訓練的模型資料進行預測。</p>
             <div class="workflow">
                 <div class="step">
-                    <button id="btn-predict" class="btn-primary">進行 AI 預測</button>
+                    <button id="btn-predict" class="btn-primary">執行預測</button>
                     <small>套用最新模型，輸出上漲機率與建議</small>
                 </div>
             </div>
@@ -394,7 +394,7 @@
 
         <!-- 預測結果說明區塊（JS 顯示後變成卡片） -->
         <div id="prediction-result-box" class="card">
-            <h2 class="card-title">AI 預測結果</h2>
+            <h2 class="card-title">預測結果</h2>
             <div id="prediction-result-content"></div>
             <p class="hint-text">
                 <strong>機率說明：</strong>此機率代表「未來 20 個交易日內，股價上漲超過 3% 的可能性」。
@@ -693,7 +693,7 @@
         });
 
         // ---------------------------------------------------------
-        // 「進行 AI 預測」按鈕
+        // 「執行預測」按鈕
         // 純預測模式：不同步資料（含美金資料）、不建立特徵、不建立標籤
         // 模型部分保留，用最後一次訓練的模型資料進行預測
         // ---------------------------------------------------------
