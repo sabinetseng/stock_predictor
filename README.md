@@ -233,7 +233,68 @@ GET /analysis/correlation/2330/?compare_target=USD_TWD
 
 沒有做這三步的話，請保持 `TRAINING_ASYNC=False`（預設值），系統會用原本同步的方式訓練，不影響使用。
 
-### 8. 啟動伺服器
+### 8. 啟動 WebSocket / ASGI 服務（支援 TFT 即時進度推送）
+
+> **注意**：使用 WebSocket 即時進度推送（TFT 訓練即時進度）需要啟動 Redis、Celery Worker、Daphne 三個服務。
+
+#### 8.1 使用 cmux 分割視窗啟動（推薦，單一終端機）
+
+> cmux 是一個輕量級的終端機分工具，可在單一視窗分割多個面板。
+
+```bash
+# 安裝 cmux（若未安裝）
+brew install cmux
+
+# 建立啟動腳本
+cat > start_services.sh << 'EOF'
+#!/bin/bash
+cd /Users/cheayungpark/Desktop/stock_predictor
+source .venv/bin/activate
+
+# 面板 1：Redis
+redis-server &
+
+# 面板 2：Celery Worker
+celery -A stock_predictor worker -l info -Q training &
+
+# 面板 3：Daphne (ASGI Server)
+daphne -b 0.0.0.0 -p 8000 stock_predictor.asgi:application
+EOF
+
+chmod +x start_services.sh
+
+# 使用 cmux 分割視窗啟動
+cmux start_services.sh
+```
+
+> **cmux 常用操作**：
+> - `Ctrl+b` 然後 `"` → 水平分割
+> - `Ctrl+b` 然後 `%` → 垂直分割
+> - `Ctrl+b` 然後 `o` → 切換面板
+> - `Ctrl+b` 然後 `d` → 脫離 session（服務繼續在背景跑）
+> - `cmux attach` → 重新連回 session
+
+#### 8.2 傳統方式：手動開啟 3-4 個終端機
+
+如果不想用 cmux，可手動開啟 3-4 個終端機：
+
+```bash
+# 終端機 1：Redis
+redis-server
+
+# 終端機 2：Celery Worker
+cd /Users/cheayungpark/Desktop/stock_predictor
+source .venv/bin/activate
+celery -A stock_predictor worker -l info -Q training
+
+# 終端機 3：Daphne (ASGI Server)
+daphne -b 0.0.0.0 -p 8000 stock_predictor.asgi:application
+
+# 終端機 4 (可選)：Celery Beat
+celery -A stock_predictor beat -l info
+```
+
+### 9. 啟動開發伺服器
 
 ```bash
 python manage.py runserver
