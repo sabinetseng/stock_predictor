@@ -109,7 +109,7 @@
             </div>
             <div class="mid-col">
                 <div class="panel">
-                    <h3 id="main-title">主圖：K 線走勢、均線與 AI 買賣點</h3>
+                    <h3 id="main-title">主圖：K 線走勢、均線與模型買賣訊號</h3>
                     <div id="chart-main" style="height: 420px;"></div>
                 </div>
                 <div class="panel">
@@ -124,6 +124,47 @@
                     </div>
                     <div id="chart-feat" style="height: 200px;"></div>
                 </div>
+                <div class="panel" id="blind-metrics-panel">
+                    <h3>模型評估（盲測區）</h3>
+                    <div class="metric-row">
+                        <div class="metric-card">
+                            <div class="label">盲測 AUC</div>
+                            <div class="value" id="blind-auc">-</div>
+                        </div>
+                        <div class="metric-card">
+                            <div class="label">盲測 PR-AUC</div>
+                            <div class="value" id="blind-pr-auc">-</div>
+                        </div>
+                        <div class="metric-card">
+                            <div class="label">盲測準確率</div>
+                            <div class="value" id="blind-accuracy">-</div>
+                        </div>
+                        <div class="metric-card">
+                            <div class="label">盲測精確率</div>
+                            <div class="value" id="blind-precision">-</div>
+                        </div>
+                        <div class="metric-card">
+                            <div class="label">盲測召回率</div>
+                            <div class="value" id="blind-recall">-</div>
+                        </div>
+                        <div class="metric-card">
+                            <div class="label">天真基準線 AUC（固定預測）</div>
+                            <div class="value" id="blind-naive-fixed-auc">0.50</div>
+                        </div>
+                        <div class="metric-card">
+                            <div class="label">天真基準線 AUC（時間序 naïve）</div>
+                            <div class="value" id="blind-naive-persistence-auc">-</div>
+                        </div>
+                        <div class="metric-card">
+                            <div class="label">盲測區 precision @ 門檻</div>
+                            <div class="value" id="blind-precision-at-threshold">-</div>
+                        </div>
+                        <div class="metric-card">
+                            <div class="label">驗證區 precision @ 門檻</div>
+                            <div class="value" id="val-precision-at-threshold">-</div>
+                        </div>
+                    </div>
+                </div>
             </div>
             <div class="right-col">
                 <!-- 策略設定面板：原獨立「策略設定」頁整併至此 -->
@@ -135,17 +176,17 @@
                         測試（驗證）區間：<b id="model-val-range">{% if run_dates %}{{ run_dates.validation_start }} ～ {{ run_dates.validation_end }}{% else %}尚未訓練{% endif %}</b>
                     </div>
                     <div class="field">
-                        <label>AI 模型架構</label>
+                        <label>模型架構</label>
                         <select id="model_type">{% for m in model_choices %}<option value="{{ m }}" {% if m == 'tft' %}selected{% endif %}>{{ m }}</option>{% endfor %}</select>
                         <div class="hint">預測、機率曲線與買賣訊號皆使用「此架構最近一次訓練完成」的模型；切換後圖表立即重算。</div>
                     </div>
                     <div class="field">
-                        <label>AI 買進機率門檻 (%)</label>
+                        <label>買進機率門檻 (%)</label>
                         <input type="number" id="threshold" min="0" max="100" step="0.5" value="{{ default_threshold_pct }}">
                         <div class="hint">特徵分數達到此門檻才觸發進場；調整後指標卡/機率圖即時重算。</div>
                     </div>
                     <button type="button" id="btn-reset-th" style="width:100%;margin-bottom:10px;">回復模型預設（{{ default_threshold_pct }}%）</button>
-                    <button type="button" id="btn-predict" style="width:100%;padding:10px;font-size:0.95rem;">進行 AI 預測</button>
+                    <button type="button" id="btn-predict" style="width:100%;padding:10px;font-size:0.95rem;">執行預測</button>
                     <div class="status" id="pred-status" style="display:none;"></div>
                     <div class="result-box" id="result"></div>
                 </div>
@@ -161,7 +202,7 @@
                 <span id="corr-status" style="color:#68766a;font-size:.8rem;">以日報酬率計算 Pearson / Spearman / 落後期 / 滾動相關</span>
             </div>
             <div class="corr-grid">
-                <div class="info-card" id="corr-pearson">尚未分析。按上方「 分析」開始，或點右欄「 進行 AI 預測」一鍵完成。</div>
+                <div class="info-card" id="corr-pearson">尚未分析。按上方「 分析」開始，或點右欄「 執行預測」一鍵完成。</div>
                 <div class="info-card" id="corr-spearman">尚未分析。</div>
             </div>
             <div id="chart-corr-lag" style="height:260px;margin-top:10px;"></div>
@@ -193,7 +234,7 @@
         return (!isNaN(v) && v >= 0 && v <= 100) ? v : MODEL_DEFAULT_THRESHOLD;
     }
 
-    // 目前選擇的模型架構：右欄「AI 模型架構」下拉選單（lightgbm / xgboost / tft）
+    // 目前選擇的模型架構：右欄「模型架構」下拉選單（lightgbm / xgboost / tft）
     // 預測、機率曲線與買賣訊號都會用「該架構最近一次訓練完成」的模型
     function getSelectedModelType() {
         const el = document.getElementById("model_type");
@@ -250,7 +291,7 @@
         const lp = lastProb();
         const th = getThresholdPct();
         const row = document.getElementById("metric-row");
-        // ===== 第 4 張卡：AI 推論結果（原左下角 diag 卡整併至此，避免重複顯示）=====
+        // ===== 第 4 張卡：模型判讀結果（原左下角 diag 卡整併至此，避免重複顯示）=====
         // 狀態機（與後端歷史買賣點模擬同一套規則，見 services.compute_history_signals）：
         //   空手：機率 >= 門檻 → 新觸發建倉 (BUY)；否則 → 維持觀望 (WAIT)
         //   持倉中（最近一次訊號是買點且尚未出場）以「最近買點收盤 → 最新收盤」報酬比對停利/停損門檻：
@@ -259,7 +300,7 @@
         //   最新機率日剛觸發賣點 →「賣出訊號觸發 (SELL)」並標註原因（停利／停損／機率跌破門檻）。
         // 門檻由後端 API 帶入（take_profit_pct/stop_loss_pct，與歷史買賣點模擬 S-2 用同一組常數），
         // K 線上的 S 旗標即這套紀律的歷史軌跡（歷史模擬買點／賣點次數也顯示在卡片上）。
-        // 停利／停損門檻：供前端「AI 推論結果」卡片的持倉狀態判斷（停利賣出/停損賣出/續抱）
+        // 停利／停損門檻：供前端「模型判讀結果」卡片的持倉狀態判斷（停利賣出/停損賣出/續抱）
         const TP = (typeof CHART_DATA.take_profit_pct === "number") ? CHART_DATA.take_profit_pct : 0.06;
         const SL = (typeof CHART_DATA.stop_loss_pct === "number") ? CHART_DATA.stop_loss_pct : 0.045;
         const tpTxt = "+" + (TP * 100).toFixed(1) + "%", slTxt = "-" + (SL * 100).toFixed(1) + "%";
@@ -334,7 +375,7 @@
             { label: "最新收盤報價", value: last ? last.close.toFixed(1) + " 元" : "-", delta: "還原收盤價" },
             { label: "突破概率預測", value: fmtPct(lp === null ? 0 : lp), delta: "門檻 " + th + "%" },
             {
-                label: "【" + STOCK_CODE + " " + STOCK_NAME + "】AI 推論結果",
+                label: "【" + STOCK_CODE + " " + STOCK_NAME + "】模型判讀結果",
                 value: sig,
                 valueStyle: ' style="color:' + txtColor + '"',
                 borderStyle: ' style="border-left:4px solid ' + borderColor + '"',
@@ -376,7 +417,7 @@
         if (sells.length) se.push({ name: "SELL", type: "flags", onSeries: "k", data: sells, shape: "circlepin", color: "#b39bd1", style: { color: "#43325e" } });
         Highcharts.stockChart("chart-main", {
             rangeSelector: { enabled: true, inputEnabled: false, buttons: [{ type: "month", count: 3, text: "3月" }, { type: "month", count: 6, text: "6月" }, { type: "all", text: "全部" }], selected: 2 },
-            title: { text: STOCK_NAME + "（" + STOCK_CODE + "）K 線、均線與 AI 買賣點" },
+            title: { text: STOCK_NAME + "（" + STOCK_CODE + "）K 線、均線與模型買賣訊號" },
             yAxis: { title: { text: "股價 (NTD)" } },
             series: se,
             navigator: { enabled: true, height: 28 },
@@ -387,7 +428,7 @@
 function renderProb() {
         const el = document.getElementById("chart-prob");
         const src = probs.length ? probs : predictions;
-        if (src.length === 0) { el.innerHTML = "<p style='color:#8a998c'>尚未有預測資料，請點右側「進行 AI 預測」。</p>"; return; }
+        if (src.length === 0) { el.innerHTML = "<p style='color:#8a998c'>尚未有預測資料，請點右側「執行預測」。</p>"; return; }
         const th = getThresholdPct();
         const data = src.map(p => [DATE_OF(p.date), p.probability]);
         Highcharts.stockChart("chart-prob", {
@@ -423,7 +464,7 @@ function renderProb() {
         });
     }
 
-    // 舊「AI 推論結果」診斷卡已整併進右上指標卡第 4 格（renderMetrics），
+    // 舊「模型判讀結果」診斷卡已整併進右上指標卡第 4 格（renderMetrics），
     // 此函式保留為空殼以相容既有呼叫點；diag-panel 面板元素亦已自模板移除。
     function renderDiag() {}
 
@@ -463,6 +504,33 @@ function renderProb() {
         tbody.innerHTML = html;
     }
 
+    function renderBlindMetrics() {
+        const modelType = getSelectedModelType();
+        const run = MODEL_RUNS[modelType];
+        if (!run) {
+            // No data for this model type
+            document.getElementById("blind-auc").textContent = "-";
+            document.getElementById("blind-pr-auc").textContent = "-";
+            document.getElementById("blind-accuracy").textContent = "-";
+            document.getElementById("blind-precision").textContent = "-";
+            document.getElementById("blind-recall").textContent = "-";
+            document.getElementById("blind-naive-fixed-auc").textContent = "0.50";
+            document.getElementById("blind-naive-persistence-auc").textContent = "-";
+            document.getElementById("blind-precision-at-threshold").textContent = "-";
+            document.getElementById("val-precision-at-threshold").textContent = "-";
+            return;
+        }
+        const fmt = v => (v === null || v === undefined) ? "-" : v.toFixed(4);
+        document.getElementById("blind-auc").textContent = fmt(run.test_auc);
+        document.getElementById("blind-pr-auc").textContent = fmt(run.test_pr_auc);
+        document.getElementById("blind-accuracy").textContent = fmt(run.test_accuracy);
+        document.getElementById("blind-precision").textContent = fmt(run.test_precision);
+        document.getElementById("blind-recall").textContent = fmt(run.test_recall);
+        document.getElementById("blind-naive-fixed-auc").textContent = "0.50"; // fixed
+        document.getElementById("blind-naive-persistence-auc").textContent = fmt(run.test_naive_persistence_auc);
+        document.getElementById("blind-precision-at-threshold").textContent = fmt(run.test_precision_at_threshold);
+        document.getElementById("val-precision-at-threshold").textContent = fmt(run.val_precision_at_threshold);
+    }
     function buildFeatPicker() {
         const sel = document.getElementById("feat-select");
         sel.innerHTML = Object.keys(FEAT_MAP).map(k => '<option value="' + k + '">' + FEAT_MAP[k] + "</option>").join("");
@@ -481,6 +549,7 @@ function renderProb() {
     async function refreshThresholdDependent() {
         try { await refreshSignalsFromServer(); } catch (e) {}
         renderMetrics();
+        renderBlindMetrics();
         try { renderMain(); } catch (e) {}
         try { renderProb(); } catch (e) {}
         renderDiag();
@@ -516,6 +585,7 @@ function renderProb() {
                 try {
                     await refreshChartData();
                     renderMetrics();
+                    renderBlindMetrics();
                     try { renderMain(); } catch (e) {}
                     try { renderProb(); } catch (e) {}
                     renderDiag(); renderDoctrine(); renderFeatTable();
@@ -535,7 +605,7 @@ function renderProb() {
                 // ===== 純預測模式 =====
                 // 不同步資料（含美金資料）、不建立特徵、不建立標籤
                 // 模型部分保留，用最後一次訓練的模型資料進行預測
-                setPredStatus(" 進行 AI 預測中，請稍候...");
+                setPredStatus(" 執行預測中，請稍候...");
                 const resp = await fetch("/stocks/" + STOCK_CODE + "/predict/?model_type=" + getSelectedModelType());
                 const result = await resp.json();
                 if (!result.success) throw new Error("預測失敗：" + (result.message || "未知錯誤"));
@@ -544,6 +614,7 @@ function renderProb() {
                 setPredStatus(" 重新載入圖表資料...");
                 await refreshChartData();
                 renderMetrics();
+                renderBlindMetrics();
                 try { renderMain(); } catch (e) {}
                 try { renderProb(); } catch (e) {}
                 buildFeatPicker();

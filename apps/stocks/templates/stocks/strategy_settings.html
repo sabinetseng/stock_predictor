@@ -52,19 +52,19 @@
 
         <div class="grid">
             <div class="panel">
-                <h3>AI 預測設定</h3>
+                <h3>預測設定</h3>
                 <div class="field">
-                    <label for="model_type">AI 模型架構</label>
+                    <label for="model_type">模型架構</label>
                     <select id="model_type">
                         {% for m in model_choices %}<option value="{{ m }}" {% if m == 'tft' %}selected{% endif %}>{{ m }}</option>{% endfor %}
                     </select>
                 </div>
                 <div class="field">
-                    <label for="threshold">AI 買進機率門檾 (%)  —  預設 {{ default_threshold_pct }}%</label>
+                    <label for="threshold">買進機率門檻 (%)  —  預設 {{ default_threshold_pct }}%</label>
                     <input type="number" id="threshold" min="0" max="100" step="0.5" value="{{ default_threshold_pct }}">
                     <div class="hint">特徵分數達到此門檾才觸發進場。</div>
                 </div>
-                    <button class="btn" id="btn-predict">進行 AI 預測</button>
+                    <button class="btn" id="btn-predict">執行預測</button>
                 <div class="status" id="status"></div>
                 <div class="result-box" id="result"></div>
             </div>

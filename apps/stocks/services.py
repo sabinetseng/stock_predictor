@@ -676,10 +676,264 @@ MONTHLY_MACD_FAST = 12         # 月線 MACD 快線 EMA 週期
 MONTHLY_MACD_SLOW = 26         # 月線 MACD 慢線 EMA 週期
 RS_VS_SOX_WINDOW = 20          # 個股對費半相對強弱度的計算天數
 
+# ===== 純外資籌碼特徵的常數 =====
+FOREIGN_SHORT_WINDOW = 5       # 純外資特徵的短期窗格（近5日）
+FOREIGN_LONG_WINDOW = 20       # 純外資特徵的長期窗格（近20日）
+FOREIGN_Z_WINDOW = 60          # 外資買賣超 z-score 的比較窗格（近60日）
+# 外資買賣超的「公告時差」：當日盤後才公布，因此 T 日這列只能使用
+# T-1 日（含）以前的外資資料，避免偷看未來。
+FOREIGN_CHIP_LAG_DAYS = 1
+
+# 8 個純外資籌碼特徵的欄位名稱清單。
+# 集中定義一處，`build_features` 的寫入清單、無籌碼資料時的補空值、
+# 以及訓練時的特徵清單都可以共用，避免三處各寫一次而漏改。
+FOREIGN_FEATURE_COLUMNS = [
+    "foreign_net_buy_ratio_5d",
+    "foreign_net_buy_ratio_20d",
+    "foreign_consecutive_buy_days",
+    "foreign_buy_streak_strength",
+    "foreign_net_buy_zscore_60d",
+    "foreign_volume_share",
+    "foreign_trust_divergence",
+    "trust_net_buy_ratio_20d",
+]
+
 # ===== ETF 折溢價特徵的常數 =====
 PREMIUM_MA_WINDOW = 5          # 折溢價均線窗格（近5日）
 PREMIUM_Z_WINDOW = 20          # 折溢價 z-score 窗格（近20日）
 PREMIUM_CHG_WINDOW = 5         # 折溢價變化的比較天數
+
+
+# ===== 純外資籌碼特徵：計算用純函式 =====
+# 設計原則（依專案規範）：
+#   1. 需要的資料全部由參數傳入，不依賴 Django ORM 或全域變數 → 可以單元測試
+#   2. 與既有 build_features 的邏輯完全分離 → 加新功能不影響舊功能
+#   3. 所有欄位都先做「公告時差平移」，確保 T 日只看得到 T-1 日（含）以前的資料
+
+
+def _consecutive_streak_lengths(values):
+    """
+    計算「連續同向」的長度。
+
+    做什麼：把一串買賣超數字，轉成「目前已經連續買超／賣超幾天」。
+    參數：values 是 pandas Series（正數代表買超、負數代表賣超）。
+    回傳：pandas Series。正數代表連續買超天數、負數代表連續賣超天數、
+          0 代表當日買賣超為 0 或資料缺漏。
+    範例：輸入 [3, 5, -2, -4, -1, 7] → 輸出 [1, 2, -1, -2, -3, 1]
+    """
+    lengths = []
+    current_sign = 0
+    current_length = 0
+
+    for value in values:
+        # 資料缺漏或當日買賣超為 0 → 連續紀錄中斷
+        if pd.isna(value) or value == 0:
+            current_sign = 0
+            current_length = 0
+            lengths.append(0)
+            continue
+
+        if value > 0:
+            sign = 1
+        else:
+            sign = -1
+
+        if sign == current_sign:
+            current_length = current_length + 1
+        else:
+            current_sign = sign
+            current_length = 1
+
+        lengths.append(sign * current_length)
+
+    return pd.Series(lengths, index=values.index)
+
+
+def _consecutive_streak_sums(values):
+    """
+    計算「目前這一段連續同向」的累計數量。
+
+    做什麼：區分「小額連續買好幾天」與「一次大買」，兩者的意義不同。
+    參數：values 是 pandas Series（正數代表買超、負數代表賣超）。
+    回傳：pandas Series。連續買超期間為累計買超張數、連續賣超期間為累計賣超張數。
+    範例：輸入 [3, 5, -2, -4, -1, 7] → 輸出 [3, 8, -2, -6, -7, 7]
+    """
+    sums = []
+    current_sign = 0
+    current_sum = 0.0
+
+    for value in values:
+        # 資料缺漏或當日買賣超為 0 → 這一段結束，歸零
+        if pd.isna(value) or value == 0:
+            current_sign = 0
+            current_sum = 0.0
+            sums.append(0.0)
+            continue
+
+        if value > 0:
+            sign = 1
+        else:
+            sign = -1
+
+        if sign == current_sign:
+            current_sum = current_sum + value
+        else:
+            current_sign = sign
+            current_sum = value
+
+        sums.append(current_sum)
+
+    return pd.Series(sums, index=values.index)
+
+
+def _foreign_trust_divergence(foreign_values, trust_values):
+    """
+    計算外資與投信的「方向背離程度」。
+
+    做什麼：外資與投信同向時資訊價值低；一買一賣（背離）時，通常代表兩類
+            法人的看法不同，是相對有訊號的時刻。
+    參數：
+        foreign_values：外資買賣超 Series
+        trust_values：投信買賣超 Series
+    回傳：pandas Series
+        同向（都買或都賣）→ 0
+        背離 → 以「外資方向」為正負號，大小為（較小絕對值 ÷ 較大絕對值），範圍 -1 ~ 1
+        資料缺漏 → NaN
+    範例：
+        外資 +1000、投信 -500 → +0.5（外資買、投信賣）
+        外資 -1000、投信 +500 → -0.5（外資賣、投信買）
+        外資 +1000、投信 +200 → 0（同向）
+    """
+    divergences = []
+
+    for foreign_value, trust_value in zip(foreign_values, trust_values):
+        if pd.isna(foreign_value) or pd.isna(trust_value):
+            divergences.append(float("nan"))
+            continue
+
+        foreign_abs = abs(foreign_value)
+        trust_abs = abs(trust_value)
+
+        # 任一邊完全沒動作 → 不算背離
+        if foreign_abs == 0 or trust_abs == 0:
+            divergences.append(0.0)
+            continue
+
+        foreign_is_buy = foreign_value > 0
+        trust_is_buy = trust_value > 0
+        same_direction = (foreign_is_buy and trust_is_buy) or (
+            (not foreign_is_buy) and (not trust_is_buy)
+        )
+        if same_direction:
+            divergences.append(0.0)
+            continue
+
+        if foreign_abs >= trust_abs:
+            smaller = trust_abs
+            larger = foreign_abs
+        else:
+            smaller = foreign_abs
+            larger = trust_abs
+
+        strength = smaller / larger
+
+        if foreign_is_buy:
+            divergences.append(strength)
+        else:
+            divergences.append(-strength)
+
+    return pd.Series(divergences, index=foreign_values.index)
+
+
+def compute_foreign_chip_features(chip_df, lag_days=FOREIGN_CHIP_LAG_DAYS,
+                                  fill_missing_with_last_known=True):
+    """
+    由籌碼原始資料計算 8 個「純外資」籌碼特徵（外資與投信分開計算）。
+
+    做什麼：把 FinMind 的三大法人買賣超原始張數，轉換成模型可用的比例型特徵。
+            比例化是必要的——直接用原始張數，模型只會學到「哪一支股票比較大」，
+            而不是「法人的態度有多積極」。
+    參數：
+        chip_df：pandas DataFrame，必須包含以下欄位
+            trade_date      交易日（建議先用「股價的交易日」當主軸對齊過）
+            foreign_net_buy 外資買賣超（張）
+            trust_net_buy   投信買賣超（張）
+            volume          當日成交量（張），用來把買超換算成比例
+        lag_days：平移幾個交易日，預設 1。代表 T 日這列只用 T-1 日（含）以前的資料，
+                  因為外資買賣超是當日盤後才公布（避免 look-ahead 偷看未來）。
+        fill_missing_with_last_known：是否用「上一個已知值」補缺值，預設 True。
+            為什麼要補？若某天籌碼來源缺漏，缺值會沿著 rolling 窗格污染後面約 20 列，
+            讓整段特徵失效。用「最近一次已公布的數值」是實務上合理的替代，
+            也符合「當下能知道的資訊」這個原則。
+    回傳：
+        pandas DataFrame，含 trade_date 與 8 個特徵欄位：
+            foreign_net_buy_ratio_5d、foreign_net_buy_ratio_20d、
+            foreign_consecutive_buy_days、foreign_buy_streak_strength、
+            foreign_net_buy_zscore_60d、foreign_volume_share、
+            foreign_trust_divergence、trust_net_buy_ratio_20d
+    """
+    working = chip_df[["trade_date", "foreign_net_buy", "trust_net_buy", "volume"]].copy()
+    working["trade_date"] = pd.to_datetime(working["trade_date"])
+    working = working.sort_values("trade_date").reset_index(drop=True)
+
+    foreign = working["foreign_net_buy"].astype(float)
+    trust = working["trust_net_buy"].astype(float)
+    volume = working["volume"].astype(float)
+
+    # 先補缺值，再平移。順序不能顛倒：先平移再補值，會把「空缺的那一天」
+    # 之後的每一天都拉進錯誤的舊值。
+    if fill_missing_with_last_known:
+        foreign = foreign.ffill()
+        trust = trust.ffill()
+        volume = volume.ffill()
+
+    # 關鍵：公告時差平移。T 日這列只能看到 T-lag_days 日（含）以前的籌碼資料。
+    foreign_lagged = foreign.shift(lag_days)
+    trust_lagged = trust.shift(lag_days)
+    volume_lagged = volume.shift(lag_days)
+
+    result = pd.DataFrame({"trade_date": working["trade_date"]})
+
+    # 1) 外資近 5 日累計買賣超佔近 5 日成交量比例 (%)
+    foreign_sum_short = foreign_lagged.rolling(FOREIGN_SHORT_WINDOW).sum()
+    volume_sum_short = volume_lagged.rolling(FOREIGN_SHORT_WINDOW).sum()
+    result["foreign_net_buy_ratio_5d"] = (
+        foreign_sum_short / volume_sum_short.replace(0, pd.NA)
+    ) * 100
+
+    # 2) 外資近 20 日累計買賣超佔近 20 日成交量比例 (%)
+    foreign_sum_long = foreign_lagged.rolling(FOREIGN_LONG_WINDOW).sum()
+    volume_sum_long = volume_lagged.rolling(FOREIGN_LONG_WINDOW).sum()
+    result["foreign_net_buy_ratio_20d"] = (
+        foreign_sum_long / volume_sum_long.replace(0, pd.NA)
+    ) * 100
+
+    # 3) 外資連續買超天數（負值代表連續賣超天數）
+    result["foreign_consecutive_buy_days"] = _consecutive_streak_lengths(foreign_lagged)
+
+    # 4) 目前這一段連續買超的累計張數
+    result["foreign_buy_streak_strength"] = _consecutive_streak_sums(foreign_lagged)
+
+    # 5) 外資當日買賣超相對自身近 60 日均值的標準分數
+    #    用標準分數可以消除「大型股金額天生就大」的規模偏誤
+    foreign_mean_60 = foreign_lagged.rolling(FOREIGN_Z_WINDOW).mean()
+    foreign_std_60 = foreign_lagged.rolling(FOREIGN_Z_WINDOW).std()
+    result["foreign_net_buy_zscore_60d"] = (foreign_lagged - foreign_mean_60) / foreign_std_60.replace(
+        0, pd.NA
+    )
+
+    # 6) 外資當日買賣超佔當日成交量比例 (%)
+    result["foreign_volume_share"] = (foreign_lagged / volume_lagged.replace(0, pd.NA)) * 100
+
+    # 7) 外資與投信買賣超方向背離程度
+    result["foreign_trust_divergence"] = _foreign_trust_divergence(foreign_lagged, trust_lagged)
+
+    # 8) 投信近 20 日累計買賣超佔近 20 日成交量比例 (%)
+    #    這是「對照組」：有了它，模型才能自己學會分辨外資與投信的不同意義
+    trust_sum_long = trust_lagged.rolling(FOREIGN_LONG_WINDOW).sum()
+    result["trust_net_buy_ratio_20d"] = (trust_sum_long / volume_sum_long.replace(0, pd.NA)) * 100
+
+    return result
 
 
 def _is_etf(stock):
@@ -996,12 +1250,31 @@ def build_daily_features(stock_code):
 
         # 融資餘額 MoM：相較於20個交易日前的變化率
         merged["margin_mom"] = merged["margin_balance"].pct_change(periods=MARGIN_MOM_WINDOW, fill_method=None)
+
+        # ===== 純外資籌碼特徵（外資與投信分開，並依公告時差平移一日）=====
+        # 呼叫獨立的純函式，需要的資料全部由參數傳入（不依賴這裡的區域變數），
+        # 因此既有特徵的計算完全不受影響。
+        # 以「股價的交易日」當主軸（left），把籌碼資料對齊進來，再交給純函式。
+        # 這樣最新一個交易日即使當天的籌碼還沒公布，也能用「前一個已公布日」
+        # 的資料算出特徵，不會整個變空（否則要一路退到前一筆才有預測值）。
+        chip_for_foreign = price_df[["trade_date", "volume"]].merge(
+            chip_df[["trade_date", "foreign_net_buy", "trust_net_buy"]],
+            on="trade_date",
+            how="left",
+        )
+        foreign_features = compute_foreign_chip_features(
+            chip_for_foreign, lag_days=FOREIGN_CHIP_LAG_DAYS
+        )
+        merged = merged.merge(foreign_features, on="trade_date", how="left")
     else:
         merged["institutional_net_buy_ratio"] = None
         merged["margin_usage_ratio"] = None
         merged["inst_net_buy_20d"] = None
         merged["inst_accel"] = None
         merged["margin_mom"] = None
+        # 沒有籌碼資料時，純外資特徵整欄留空（訓練時會被自動剔除）
+        for foreign_col in FOREIGN_FEATURE_COLUMNS:
+            merged[foreign_col] = None
 
     # 4. 相對大盤（^TWII）：超額報酬與 Beta
     #    改用 merge_asof（最近一筆已知）對齊——原本用「精準日期 left join」，
@@ -1168,6 +1441,11 @@ def build_daily_features(stock_code):
         # ETF 折溢價特徵（僅 ETF 標的有值）
         "etf_premium_discount", "etf_premium_ma5", "etf_premium_z20", "etf_premium_chg_5d",
     ]
+
+    # 純外資籌碼特徵（外資與投信分開；已依公告時差平移一日）
+    # 直接由共用的欄位清單常數展開，避免日後新增欄位時漏改這個寫入清單
+    for foreign_col in FOREIGN_FEATURE_COLUMNS:
+        feature_columns.append(foreign_col)
 
     saved_count = 0
     for _, row in merged.iterrows():
@@ -1407,9 +1685,13 @@ def compute_history_signals(stock_code, lookback_days=250, threshold_override=No
     # （LightGBM / XGBoost 原生支援缺值），不因它而丟棄整列。
     has_monthly = StockFeatureMonthly.objects.filter(stock=stock).exists()
     unavailable = set() if has_monthly else {"revenue_mom", "revenue_yoy"}
-    threshold = float(threshold_override) if threshold_override else (
-        float(getattr(latest_run, "threshold", None) or 0.5)
-    )
+    # 門檻：改呼叫 predict() 共用的 resolve_prediction_threshold()，
+    # 確保「決策看板訊號」與「預測標籤」用的是同一個門檻（SPEC.md 功能需求 4）。
+    # 外部指定（策略面板即時調整）優先，其次訓練紀錄 threshold，最後全域預設。
+    if threshold_override:
+        threshold = float(threshold_override)
+    else:
+        threshold = resolve_prediction_threshold(latest_run)
 
     daily_qs = list(
         StockFeatureDaily.objects.filter(stock=stock)
@@ -2060,6 +2342,37 @@ def _run_full_pipeline(code_list, model_type, label_version, n_repeats,
 # 模型預測
 # ---------------------------------------------------------
 
+def resolve_prediction_threshold(run):
+    """
+    取得「把機率轉成 0／1 標籤」要用的門檻值。
+
+    為什麼要獨立成一個函式（SPEC.md 功能需求 4「預測輸出調整」）：
+    過去「預測」寫死用 0.5 當門檻，但「決策看板／訊號」用的是訓練紀錄上的
+    threshold（策略面板可調整），兩邊各算各的 → 同一筆機率可能出現
+    「預測說買、看板說不買」的不一致。統一由這裡決定門檻，兩邊都呼叫它。
+
+    吃什麼參數：
+        run：ModelTrainingRun 物件（可以是 None）。
+
+    回傳什麼：
+        float，0~1 之間的門檻值。
+
+    優先序：
+        1. 訓練紀錄自己的 threshold（代表「這個模型訓練時的決策門檻」）
+        2. settings.PREDICTION_THRESHOLD（全域預設值，未設定時為 0.5）
+    """
+    from django.conf import settings
+
+    run_threshold = None
+    if run is not None:
+        run_threshold = getattr(run, "threshold", None)
+
+    if run_threshold is not None:
+        return float(run_threshold)
+
+    return float(getattr(settings, "PREDICTION_THRESHOLD", 0.5))
+
+
 def predict(stock_code, model_type=None):
     """
     載入「最近一次訓練完成」（可依 model_type 限定）的模型，對指定股票的最新一筆特徵做預測。
@@ -2069,7 +2382,11 @@ def predict(stock_code, model_type=None):
     2. 取該股票最新一筆 StockFeatureDaily
     3. 補上最近一筆已公告的月營收特徵（revenue_mom / revenue_yoy）
     4. 若特徵有缺值（代表滾動窗格天數還不夠），拒絕預測並說明原因
-    5. 載入模型檔案，算出機率，寫入 StockPrediction
+    5. 載入模型檔案，算出機率
+    6. 用「訓練紀錄的門檻」把機率轉成 0/1 標籤（門檻來源見
+       resolve_prediction_threshold：優先用 run.threshold，否則用
+       settings.PREDICTION_THRESHOLD），寫入 StockPrediction 並記錄 threshold_used，
+       確保「預測標籤」與「決策看板訊號」用的是同一個門檻。
 
     回傳：dict，{"success": bool, "message": str, "data": {...}}
     """
@@ -2086,6 +2403,10 @@ def predict(stock_code, model_type=None):
             "message": f"尚未有訓練完成的模型{model_hint}，請先在「訓練/驗證區間設定」建立訓練紀錄並完成訓練",
             "data": None,
         }
+
+    # 門檻值：與決策看板／訊號共用同一套規則（SPEC.md 功能需求 4），
+    # 優先用訓練紀錄上的 threshold，沒有才退回 settings.PREDICTION_THRESHOLD。
+    threshold = resolve_prediction_threshold(latest_run)
 
     stock = StockBasicInfo.objects.filter(stock_code=stock_code).first()
     if not stock:
@@ -2172,21 +2493,33 @@ def predict(stock_code, model_type=None):
         Xs = pd.DataFrame(recs)[feat_order]
         Xs = Xs.apply(pd.to_numeric, errors="coerce").astype("float64")
         proba = float(model.predict_proba(Xs)[:, 1][-1])
-        label = int(proba > 0.5)
+        # 門檻比較一律用「>= threshold」：與訓練端 y_pred=(proba>=門檻)、
+        # 決策看板訊號（穿越制 p >= 門檻）保持同一套判定規則。
+        label = int(proba >= threshold)
 
         pred_date = collected[0][0].trade_date  # 最新一筆「特徵完整」的交易日
         StockPrediction.objects.update_or_create(
             stock=stock, trade_date=pred_date, model_version=latest_run.model_version,
-            defaults={"predicted_probability": proba, "predicted_label": label},
+            defaults={
+                "predicted_probability": proba,
+                "predicted_label": label,
+                # 記錄「這筆標籤是用哪個門檻算出來的」，日後門檻被調整時
+                # 才分得出舊資料是用舊門檻判的（SPEC.md 功能需求 4）
+                "threshold_used": threshold,
+            },
         )
         return {
             "success": True,
-            "message": f"預測完成（模型版本：{latest_run.model_version}，機率：{proba:.2%}）",
+            "message": (
+                f"預測完成（模型版本：{latest_run.model_version}，"
+                f"機率：{proba:.2%}，門檻：{threshold:.1%}）"
+            ),
             "data": {
                 "stock_code": stock_code,
                 "trade_date": pred_date.isoformat(),
                 "predicted_probability": proba,
                 "predicted_label": label,
+                "threshold": threshold,
                 "model_version": latest_run.model_version,
             },
         }
@@ -2239,9 +2572,17 @@ def predict(stock_code, model_type=None):
     has_premium = StockFeatureDaily.objects.filter(
         stock=stock, etf_premium_discount__isnull=False
     ).exists()
+    # 純外資籌碼特徵也是「結構性可能不可得」的一組：若這檔標的完全沒有籌碼資料
+    # （例如新上市、或資料源尚未提供三大法人買賣超），整組欄位會是空的，
+    # 這種情況要放行，不能讓預測整個失敗（與訓練端「整欄皆空自動剔除」對稱）。
+    has_foreign_chip = StockFeatureDaily.objects.filter(
+        stock=stock, foreign_volume_share__isnull=False
+    ).exists()
     allowed_missing = set()
     if not has_monthly:
         allowed_missing |= {"revenue_mom", "revenue_yoy"}
+    if not has_foreign_chip:
+        allowed_missing |= set(FOREIGN_FEATURE_COLUMNS)
     if not has_premium:
         allowed_missing |= {
             "etf_premium_discount", "etf_premium_ma5", "etf_premium_z20", "etf_premium_chg_5d",
@@ -2256,21 +2597,31 @@ def predict(stock_code, model_type=None):
         }
 
     proba = float(model.predict_proba(X)[:, 1][0])
-    label = int(proba > 0.5)
+    # 與 TFT 分支、訓練端、決策看板訊號同一套判定規則（>= 門檻）
+    label = int(proba >= threshold)
 
     StockPrediction.objects.update_or_create(
         stock=stock, trade_date=latest_feature.trade_date, model_version=latest_run.model_version,
-        defaults={"predicted_probability": proba, "predicted_label": label},
+        defaults={
+            "predicted_probability": proba,
+            "predicted_label": label,
+            # 記錄「這筆標籤是用哪個門檻算出來的」（SPEC.md 功能需求 4）
+            "threshold_used": threshold,
+        },
     )
 
     return {
         "success": True,
-        "message": f"預測完成（模型版本：{latest_run.model_version}，機率：{proba:.2%}）",
+        "message": (
+            f"預測完成（模型版本：{latest_run.model_version}，"
+            f"機率：{proba:.2%}，門檻：{threshold:.1%}）"
+        ),
         "data": {
             "stock_code": stock_code,
             "trade_date": latest_feature.trade_date.isoformat(),
             "predicted_probability": proba,
             "predicted_label": label,
+            "threshold": threshold,
             "model_version": latest_run.model_version,
         },
     }

@@ -1,6 +1,13 @@
 # 機密設定，不可提交
 .env
 
+# 安裝／除錯過程的暫時產物（2026-09-29 加：避免誤 commit 安裝 log）
+*.log
+installed.txt
+requirements_no_torch.txt
+.pytest_cache/
+.DS_Store
+
 # Python
 __pycache__/
 *.pyc
